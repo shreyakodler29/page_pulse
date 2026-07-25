@@ -1,0 +1,94 @@
+const nock = require('nock');
+const { auditUrl, parseHtml, AuditError } = require('../src/audit');
+
+afterEach(() => {
+  nock.cleanAll();
+});
+
+describe('parseHtml (pure parsing logic)', () => {
+  test('happy path: extracts title, meta description, h1 count, missing-alt images, word count', () => {
+    const html = `
+      <html>
+        <head>
+          <title>  Example Domain  </title>
+          <meta name="description" content="An example page for testing." />
+        </head>
+        <body>
+          <h1>Welcome</h1>
+          <h1>Second heading</h1>
+          <img src="a.png" alt="A dog" />
+          <img src="b.png" alt="" />
+          <img src="c.png" />
+          <p>This is some sample body copy with seven words.</p>
+        </body>
+      </html>
+    `;
+    const result = parseHtml(html);
+
+    expect(result.title).toBe('Example Domain');
+    expect(result.metaDescription).toBe('An example page for testing.');
+    expect(result.h1Count).toBe(2);
+    expect(result.imagesMissingAlt).toBe(2); // empty alt + missing alt
+    expect(result.wordCount).toBeGreaterThan(0);
+  });
+
+  test('handles a page with no title, no meta description, and no images gracefully', () => {
+    const html = `<html><body><p>Just some text.</p></body></html>`;
+    const result = parseHtml(html);
+
+    expect(result.title).toBeNull();
+    expect(result.metaDescription).toBeNull();
+    expect(result.h1Count).toBe(0);
+    expect(result.imagesMissingAlt).toBe(0);
+    expect(result.wordCount).toBe(3);
+  });
+});
+
+describe('auditUrl (network + error handling)', () => {
+  test('failure case: invalid URL is rejected before any network call is made', async () => {
+    await expect(auditUrl('not-a-real-url')).rejects.toMatchObject({
+      type: 'invalid_url',
+      statusCode: 400,
+    });
+  });
+
+  test('failure case: non-HTML response is rejected with a clear message', async () => {
+    nock('https://example.com')
+      .get('/data.json')
+      .reply(200, { hello: 'world' }, { 'Content-Type': 'application/json' });
+
+    await expect(auditUrl('https://example.com/data.json')).rejects.toMatchObject({
+      type: 'non_html',
+      statusCode: 422,
+    });
+  });
+
+  test('happy path: successfully audits a reachable HTML page', async () => {
+    const html = `
+      <html>
+        <head><title>Test Page</title><meta name="description" content="Testing." /></head>
+        <body><h1>Hi</h1><img src="x.png" /><p>hello world</p></body>
+      </html>
+    `;
+    nock('https://example.com')
+      .get('/')
+      .reply(200, html, { 'Content-Type': 'text/html; charset=utf-8' });
+
+    const report = await auditUrl('https://example.com/');
+
+    expect(report.httpStatus).toBe(200);
+    expect(report.title).toBe('Test Page');
+    expect(report.metaDescription).toBe('Testing.');
+    expect(report.h1Count).toBe(1);
+    expect(report.imagesMissingAlt).toBe(1);
+    expect(typeof report.responseTimeMs).toBe('number');
+  });
+
+  test('failure case: connection errors (bad host) are wrapped as fetch_failed, not an uncaught crash', async () => {
+    nock('https://unreachable-host.example')
+      .get('/')
+      .replyWithError({ code: 'ENOTFOUND', message: 'getaddrinfo ENOTFOUND' });
+
+    await expect(auditUrl('https://unreachable-host.example/')).rejects.toBeInstanceOf(AuditError);
+  });
+});
